@@ -176,7 +176,7 @@ def main():
     e.add_argument("repos", nargs="+")
     e.add_argument("--incremental", action="store_true")
     e.add_argument("--tar", action="store_true", help="always wrap in a .tar")
-    e.add_argument("--out", default=os.path.expanduser("~/ccbundle_out"))
+    e.add_argument("--out", default=os.path.expanduser("/mnt/c/Users/USUARIO/Downloads/ccbundle_out"))
     e.set_defaults(func=cmd_export)
 
     i = sub.add_parser("import", help="fetch claude/* branches Claude sent back")
