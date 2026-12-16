@@ -82,6 +82,7 @@ Misc:
 | `table_formatter.py` | Reusable CSV/table pretty-printer |
 | `rename_timestamp.py` | Timestamp-based bulk rename (`RenombrarTimestamps`) |
 | `deploy_sync.py`     | Deploys `.local/bin` content (`SincronizarDespliegue`) |
+| `episode_nfo.py`     | Episode .nfo files so Jellyfin keeps file-name order (tutorials, courses) |
 
 Vim macros:
 
