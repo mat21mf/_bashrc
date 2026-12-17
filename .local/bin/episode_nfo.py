@@ -20,19 +20,33 @@ Numbering (first match wins, video files sorted in natural order):
           'Lecture\\s*(?P<ep>\\d+)'             ->  "Course - Lecture 7"
           '[Ss](?P<season>\\d+)[Ee](?P<ep>\\d+)' ->  "s02e05 Title"
     - --sequential: ignore digits, number files 1..N in natural sort order
+    - --flatten: take videos from all subfolders at any depth, ordered by
+      their relative path (natural sort), and number them 1..N continuously
+      in one season. For courses split into section folders whose lesson
+      numbers restart in every section.
 Seasons (unless the regex has a "season" group):
     - default: every file goes to --season (default 1)
     - --seasons-from-subdirs: each subfolder is a season (leading digits of
       the folder name, or its position in natural sort order); files directly
       in the series folder go to --season
+    - --season-nfo: also write season.nfo in the folders Jellyfin treats as
+      seasons (the direct subfolders of the series folder). With
+      --seasons-from-subdirs the season title is the folder name without its
+      number; with --flatten it is --season-title (if given).
 Titles: the file name minus the matched number, "_" turned into spaces.
     --keep-title uses the file name as is.
+
+Note on wrapper folders: Jellyfin treats every direct subfolder of a series
+folder as a season. A download with all content inside one extra folder
+(series/wrapper/section/lesson.mp4) shows up as one season named after the
+wrapper. Use --flatten --season-nfo for that layout, or move the section
+folders up one level and use --seasons-from-subdirs --season-nfo.
 
 Safety:
     - dry run by default; nothing is written without --write
     - every generated .nfo carries a marker comment; existing .nfo files
       without the marker are never overwritten unless --force
-    - --clean removes only .nfo files that carry the marker
+    - --clean removes only .nfo files that carry the marker (any depth)
     - missing numbers or duplicate season/episode pairs abort that series
 
 After writing: in Jellyfin, open the series > Refresh metadata >
@@ -45,7 +59,8 @@ Usage:
 Examples:
     episode_nfo.py "/path/to/Course"                 # dry run
     episode_nfo.py "/path/to/Course" --write
-    episode_nfo.py "/path/to/Course" --seasons-from-subdirs --write
+    episode_nfo.py "/path/to/Course" --seasons-from-subdirs --season-nfo
+    episode_nfo.py "/path/to/Course" --flatten --season-nfo --season-title "Course"
     episode_nfo.py "/path/to/Course" --regex 'Lecture\\s*(?P<ep>\\d+)'
     episode_nfo.py "/path/to/Course" --clean --write
 """
@@ -88,6 +103,15 @@ def tidy(text, fallback):
     return t or fallback
 
 
+def strip_leading_number(name):
+    return tidy(LEADING_NUM.sub("", name, count=1), name)
+
+
+def is_content_dir(d):
+    return (d.is_dir() and d.name.lower() not in EXTRAS_DIRS
+            and not d.name.startswith("."))
+
+
 def list_videos(folder):
     return sorted(
         (p for p in folder.iterdir()
@@ -96,13 +120,26 @@ def list_videos(folder):
     )
 
 
+def list_subdirs(folder):
+    return sorted((d for d in folder.iterdir() if is_content_dir(d)),
+                  key=lambda d: natural_key(d.name))
+
+
+def list_videos_deep(folder):
+    """All videos below folder, skipping extras/hidden dirs, path order."""
+    out = list_videos(folder)
+    for d in list_subdirs(folder):
+        out.extend(list_videos_deep(d))
+    return out
+
+
 def number_files(files, rx, sequential, keep_title):
     """Return list of (season_or_None, episode, title, path)."""
     out = []
     for i, p in enumerate(files, start=1):
         stem = p.stem
         if sequential:
-            title = stem if keep_title else tidy(stem, stem)
+            title = stem if keep_title else strip_leading_number(stem)
             out.append((None, i, title, p))
             continue
         m = rx.search(stem)
@@ -121,41 +158,61 @@ def number_files(files, rx, sequential, keep_title):
 
 
 def plan_series(series_dir, args, rx):
-    """Return list of (season, episode, title, video_path)."""
-    plan = []
-    groups = [(args.season, list_videos(series_dir))]
+    """Return (episodes, seasons).
 
-    if args.seasons_from_subdirs:
-        subdirs = sorted(
-            (d for d in series_dir.iterdir()
-             if d.is_dir() and d.name.lower() not in EXTRAS_DIRS
-             and not d.name.startswith(".")),
-            key=lambda d: natural_key(d.name),
-        )
-        for pos, d in enumerate(subdirs, start=1):
-            m = LEADING_NUM.match(d.name)
-            groups.append((int(m.group(1)) if m else pos, list_videos(d)))
+    episodes: list of (season, episode, title, video_path)
+    seasons:  list of (folder, season_number, title_or_None) for season.nfo
+    """
+    episodes = []
+    seasons = []
 
-    for dir_season, files in groups:
-        for season, ep, title, p in number_files(
-                files, rx, args.sequential, args.keep_title):
-            plan.append((season if season is not None else dir_season,
-                         ep, title, p))
+    if args.flatten:
+        files = list_videos_deep(series_dir)
+        for _, ep, title, p in number_files(files, rx, True,
+                                            args.keep_title):
+            episodes.append((args.season, ep, title, p))
+        if args.season_nfo:
+            tops = [d for d in list_subdirs(series_dir)
+                    if any(series_dir / q.relative_to(series_dir).parts[0]
+                           == d for q in files)]
+            if len(tops) > 1:
+                print("warning: %d top-level folders hold videos; Jellyfin "
+                      "will show them as separate seasons" % len(tops))
+            for d in tops:
+                seasons.append((d, args.season, args.season_title))
+    else:
+        groups = [(args.season, None, list_videos(series_dir))]
+        if args.seasons_from_subdirs:
+            for pos, d in enumerate(list_subdirs(series_dir), start=1):
+                m = LEADING_NUM.match(d.name)
+                groups.append((int(m.group(1)) if m else pos, d,
+                               list_videos(d)))
+        for dir_season, folder, files in groups:
+            for season, ep, title, p in number_files(
+                    files, rx, args.sequential, args.keep_title):
+                episodes.append((season if season is not None
+                                 else dir_season, ep, title, p))
+            if args.season_nfo and folder is not None and files:
+                seasons.append((folder, dir_season,
+                                strip_leading_number(folder.name)))
 
     seen = {}
-    for season, ep, _, p in plan:
+    for season, ep, _, p in episodes:
         key = (season, ep)
         if key in seen:
             raise ValueError("duplicate S%02dE%02d: '%s' and '%s'"
                              % (season, ep, seen[key], p))
         seen[key] = p
-    return plan
+    return episodes, seasons
 
 
-def nfo_text(season, episode, title):
-    return (
-        '<?xml version="1.0" encoding="utf-8" standalone="yes"?>\n'
-        + MARKER + "\n"
+def nfo_header():
+    return ('<?xml version="1.0" encoding="utf-8" standalone="yes"?>\n'
+            + MARKER + "\n")
+
+
+def episode_nfo_text(season, episode, title):
+    return nfo_header() + (
         "<episodedetails>\n"
         "  <title>%s</title>\n"
         "  <season>%d</season>\n"
@@ -164,12 +221,30 @@ def nfo_text(season, episode, title):
     ) % (escape(title), season, episode)
 
 
+def season_nfo_text(season, title):
+    body = "<season>\n"
+    if title:
+        body += "  <title>%s</title>\n" % escape(title)
+    body += "  <seasonnumber>%d</seasonnumber>\n</season>\n" % season
+    return nfo_header() + body
+
+
 def is_ours(nfo):
     try:
         head = nfo.read_text(encoding="utf-8", errors="replace")[:300]
     except OSError:
         return False
     return MARKER in head
+
+
+def classify(nfo, text, force):
+    if not nfo.exists():
+        return "new"
+    if not is_ours(nfo) and not force:
+        return "skip"
+    if nfo.read_text(encoding="utf-8", errors="replace") == text:
+        return "same"
+    return "update"
 
 
 def do_clean(series_dir, write):
@@ -194,9 +269,18 @@ def main():
                          "'season'), searched in the file name without "
                          "extension (default: leading digits)")
     ap.add_argument("--season", type=int, default=1,
-                    help="season for files in the series folder (default 1)")
-    ap.add_argument("--seasons-from-subdirs", action="store_true",
-                    help="treat each subfolder as one season")
+                    help="season for files in the series folder, or for "
+                         "all files with --flatten (default 1)")
+    mode = ap.add_mutually_exclusive_group()
+    mode.add_argument("--seasons-from-subdirs", action="store_true",
+                      help="treat each subfolder as one season")
+    mode.add_argument("--flatten", action="store_true",
+                      help="number videos of all subfolders 1..N in path "
+                           "order, in one season")
+    ap.add_argument("--season-nfo", action="store_true",
+                    help="also write season.nfo in the season folders")
+    ap.add_argument("--season-title",
+                    help="season title for season.nfo with --flatten")
     ap.add_argument("--sequential", action="store_true",
                     help="number 1..N by natural sort, ignore digits in names")
     ap.add_argument("--keep-title", action="store_true",
@@ -231,37 +315,45 @@ def main():
             continue
 
         try:
-            plan = plan_series(series_dir, args, rx)
+            episodes, seasons = plan_series(series_dir, args, rx)
         except ValueError as e:
             print("ERROR: %s" % e, file=sys.stderr)
             status = 1
             continue
-        if not plan:
+        if not episodes:
             print("no video files found")
             continue
 
-        width = max(2, len(str(max(ep for _, ep, _, _ in plan))))
         counts = {"new": 0, "update": 0, "same": 0, "skip": 0}
-        for season, ep, title, video in sorted(plan,
-                                               key=lambda t: (t[0], t[1])):
-            nfo = video.with_suffix(".nfo")
-            text = nfo_text(season, ep, title)
-            if not nfo.exists():
-                action = "new"
-            elif not is_ours(nfo) and not args.force:
-                action = "skip"
-            elif nfo.read_text(encoding="utf-8", errors="replace") == text:
-                action = "same"
-            else:
-                action = "update"
+
+        def emit(action, label, nfo, text):
             counts[action] += 1
-            print("%-6s S%02dE%0*d  %s  <-  %s"
-                  % (action, season, width, ep, title, video.name))
+            print("%-6s %s" % (action, label))
             if args.write and action in ("new", "update"):
                 nfo.write_text(text, encoding="utf-8", newline="\n")
 
-        print("total %d: %s%s" % (
-            len(plan),
+        for folder, season, title in seasons:
+            nfo = folder / "season.nfo"
+            text = season_nfo_text(season, title)
+            emit(classify(nfo, text, args.force),
+                 "season %d  %s  ->  %s"
+                 % (season, title or "(folder name)",
+                    nfo.relative_to(series_dir)),
+                 nfo, text)
+
+        width = max(2, len(str(max(ep for _, ep, _, _ in episodes))))
+        for season, ep, title, video in sorted(episodes,
+                                               key=lambda t: (t[0], t[1])):
+            nfo = video.with_suffix(".nfo")
+            text = episode_nfo_text(season, ep, title)
+            emit(classify(nfo, text, args.force),
+                 "S%02dE%0*d  %s  <-  %s"
+                 % (season, width, ep, title, video.relative_to(series_dir)),
+                 nfo, text)
+
+        print("total %d episode(s)%s: %s%s" % (
+            len(episodes),
+            ", %d season.nfo" % len(seasons) if seasons else "",
             ", ".join("%s %d" % (k, v) for k, v in counts.items() if v),
             "" if args.write else "  (dry run, use --write)"))
         if counts["skip"]:
